@@ -172,3 +172,15 @@ figure
 stat
 # Local manuscript drafts (never commit)
 menuscript/
+
+# Local links to data, paper checkpoints and revision runs (never commit)
+/paper_runs
+/paper_results
+/runs
+data/'19
+data/'20 Int. (SNU-adult)
+data/'20 Ext. (SNUBH-adult)
+data/'21 Ext. (SNUBH-child)
+
+# Patient-level split lists contain hospital numbers (never commit)
+configs/splits/

@@ -26,8 +26,19 @@ class _HierarchicalCore(nn.Module):
         activation_fn=nn.ReLU(),
         convs_per_block=3,
         blocks_per_level=3,
+        fixes=False,
+        encoder=None,
     ):
         """Initializes a HierarchicalCore.
+
+        `fixes=True` (revision experiment, off by default) follows the DeepMind reference:
+        reparameterised latent samples (rsample) and the latent concatenated with the full decoder
+        features instead of with the 2*latent_dim mu/log-sigma map. The scale keeps softplus (fp32) for
+        numerical stability; the reference uses exp().
+
+        `encoder="resnet50_imagenet"` (revision experiment, off by default) replaces the 9-level residual encoder with
+        an ImageNet-pretrained ResNet-50 that returns the same 9 feature maps (channels/resolutions), see
+        model/pretrained_encoder.py. None = original encoder.
 
         Args:
             latent_dims (List): List of integers specifying the dimensions of the latents at
@@ -52,6 +63,8 @@ class _HierarchicalCore(nn.Module):
         self._convs_per_block = convs_per_block
         self.in_channels = in_channels
         self._blocks_per_level = blocks_per_level
+        self._fixes = fixes
+        self._encoder_type = encoder
 
         if down_channels_per_block is None:
             self._dowm_channels_per_block = channels_per_block
@@ -61,28 +74,29 @@ class _HierarchicalCore(nn.Module):
         self.num_latent_levels = len(self._latent_dims)
 
         # encoder
-        encoder = []
-        for level in range(self.num_levels):
-            for _ in range(self._blocks_per_level):
-                encoder.append(
-                    Res_block(
-                        in_channels=self.in_channels,
-                        out_channels=self._channels_per_block[level],
-                        activation_fn=self._activation_fn,
-                        convs_per_block=self._convs_per_block,
-                    )
-                )
-                self.in_channels = self._channels_per_block[level]
-            if level != self.num_levels - 1:
-                encoder.append(Resize_down())
-        self.encoder = nn.Sequential(*encoder)
+        if encoder is not None:
+            from .pretrained_encoder import ENCODER_TYPES, ResNet50Encoder
+
+            assert encoder in ENCODER_TYPES, f"unknown model.ablation_study.encoder: {encoder!r}"
+            self.encoder = ResNet50Encoder(
+                in_channels=self.in_channels,
+                channels_per_block=self._channels_per_block,
+                activation_fn=self._activation_fn,
+                convs_per_block=self._convs_per_block,
+                blocks_per_level=self._blocks_per_level,
+            )
+        else:
+            self.encoder = self._original_encoder()
 
         # decoder
         decoder = []
         channels = self._channels_per_block[-1]
         for level in range(self.num_latent_levels):
             latent_dim = self._latent_dims[level]
-            self.in_channels = 3 * latent_dim + self._channels_per_block[-2 - level]
+            if self._fixes:  # [z, full decoder features] + encoder skip
+                self.in_channels = latent_dim + channels + self._channels_per_block[-2 - level]
+            else:  # original: [z, mu, log_sigma] + encoder skip
+                self.in_channels = 3 * latent_dim + self._channels_per_block[-2 - level]
             decoder.append(nn.Conv2d(channels, 2 * latent_dim, kernel_size=(1, 1), padding=0))
             decoder.append(Resize_up())
             for _ in range(self._blocks_per_level):
@@ -100,6 +114,24 @@ class _HierarchicalCore(nn.Module):
             channels = self._channels_per_block[-2 - level]
         self.decoder = nn.Sequential(*decoder)
         self.decoder.apply(init_weights_orthogonal_normal)
+
+    def _original_encoder(self):
+        """The paper's 9-level residual encoder (sets self.in_channels to the last level's width)."""
+        encoder = []
+        for level in range(self.num_levels):
+            for _ in range(self._blocks_per_level):
+                encoder.append(
+                    Res_block(
+                        in_channels=self.in_channels,
+                        out_channels=self._channels_per_block[level],
+                        activation_fn=self._activation_fn,
+                        convs_per_block=self._convs_per_block,
+                    )
+                )
+                self.in_channels = self._channels_per_block[level]
+            if level != self.num_levels - 1:
+                encoder.append(Resize_down())
+        return nn.Sequential(*encoder)
 
     def forward(
         self,
@@ -139,6 +171,8 @@ class _HierarchicalCore(nn.Module):
         """
         if skip_encoder is not None:
             encoder_outputs = skip_encoder
+        elif self._encoder_type is not None:
+            encoder_outputs = self.encoder(inputs)
         else:
             encoder_features = inputs
             encoder_outputs = []
@@ -157,7 +191,22 @@ class _HierarchicalCore(nn.Module):
 
         for i, decoder in enumerate(self.decoder):
             q, r = divmod(i, self._blocks_per_level + 2)
-            if r == 0:
+            if r == 0 and self._fixes:
+                mu_logsigma = decoder(decoder_features).float()
+                mu = mu_logsigma[:, : self._latent_dims[q]]
+                # softplus (as in the original port) rather than exp: exp() under bf16 autocast underflowed to 0
+                # in the first validation of the screening run (Normal scale must be > 0).
+                scale = F.softplus(mu_logsigma[:, self._latent_dims[q] :]) + 1.192e-07
+                dist = Normal(loc=mu, scale=scale)
+                z = dist.rsample()
+                if mean[q]:
+                    z = dist.mean
+                if z_q:
+                    z = z_q[q]
+                distributions.append(dist)
+                used_latents.append(z)
+                decoder_output_lo = torch.concat([z.to(decoder_features.dtype), decoder_features], dim=1)
+            elif r == 0:
                 decoder_features = decoder(decoder_features)
 
                 mu = decoder_features[:, : self._latent_dims[q]]
@@ -355,6 +404,8 @@ class HierarchicalProbUNet(nn.Module):
             activation_fn=activation_fn,
             convs_per_block=convs_per_block,
             blocks_per_level=blocks_per_level,
+            fixes=(ablation_study or {}).get("hpunet_fixes", False),
+            encoder=(ablation_study or {}).get("encoder", None),
         )
 
         self.posterior = _HierarchicalCore(
@@ -365,6 +416,8 @@ class HierarchicalProbUNet(nn.Module):
             activation_fn=activation_fn,
             convs_per_block=convs_per_block,
             blocks_per_level=blocks_per_level,
+            fixes=(ablation_study or {}).get("hpunet_fixes", False),
+            encoder=(ablation_study or {}).get("encoder", None),
         )
 
         self.f_comb = _StitchingDecoder(
@@ -490,6 +543,12 @@ class HierarchicalProbUNet(nn.Module):
         """
         loss = dice_score(pred, seg) * self._weights  # BCc
         mask = loss != 0
+        if self.ablation_study.get("nan_safe_dice", False):
+            # The mean runs over the grades with non-zero Dice. If none has (e.g. the GT of a sign is one grade > 0 over
+            # the whole crop and the prediction for it is exactly 0, as when the ordinal sigmoids saturate on a confident
+            # "grade 0"), the original mean is 0/0 = NaN and one such (sample, sign) poisons the whole step. Here it
+            # counts as Dice 0 (term = 1); whenever the original is finite the value is identical (clamp is a no-op).
+            return (1 - (loss * mask).sum(2) / mask.sum(2).clamp_min(1)).sum(1).mean()  # B
         return (1 - (loss * mask).sum(2) / mask.sum(2)).sum(1).mean() # B
 
     def ce_loss(self, pred: torch.Tensor, seg: torch.Tensor):
@@ -544,7 +603,11 @@ class HierarchicalProbUNet(nn.Module):
                 values holding the KL-term for each level (per batch).
         """
         kl_dict = {}
+        fixes = self.ablation_study.get("hpunet_fixes", False)
         for level, (q, p) in enumerate(zip(q_dists, p_dists)):
+            if fixes:  # ELBO direction KL(q || p), summed over latent channels and space per instance
+                kl_dict[level] = kl.kl_divergence(q, p).sum(dim=(1, 2, 3)).mean()
+                continue
             kl_per_pixel = kl.kl_divergence(p, q)
             kl_per_instance = kl_per_pixel.sum(dim=(1, 2))
             kl_dict[level] = kl_per_instance.mean()

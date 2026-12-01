@@ -1,0 +1,66 @@
+# Proposed whole-body model: fine-tune of the proposed ROI model (configs/roi_hpunet.yaml, final-epoch checkpoint of the
+# same seed) on ROI images + non-AD whole-body crops + SNUBH-adult whole-body photos of the 9 training patient groups
+# (configs/splits/20_ext_whole_train.txt, 146 photos; held-out and test patients never seen).
+# Label of a lesion crop = lesion mask x per-pixel grades predicted by the ROI model, seed 0 (scripts_rev/make_teacher_maps.py),
+# 0 outside the mask, which keeps the severity scale of the 5-rater ROI labels. Per-GPU whole-body micro-batch 6 = 3 non-AD
+# + 3 lesion photos (x 10 crops each). 30 epochs, seeds 0-2. Pipeline: scripts_rev/wb_seed.sh.
+# Run folder: runs/{logs,results}/wb_hpunet_fixed_b1e-1_w1a_masks_teacher.
+num_workers: 8   # per DataLoader (3 train loaders)
+color_constancy: shades_of_gray   # identical to the ROI model (training and whole-body test)
+
+train:
+  max_epochs: 30
+  # Paper WB fine-tune (paper_runs/0.0_whole/version_0/config.yaml): [6, 6] per GPU x 4 GPUs. 1 GPU: same per-GPU
+  # micro-batch [ROI 6, WB 6] x accumulate_grad_batches 4 = effective [24, 24] (exact: no batch statistics; the
+  # ResNet-50 BatchNorm is frozen at ImageNet stats).
+  batch_size: [6, 6]
+  accumulate_grad_batches: 4
+  reference_effective_batch: 24
+  lr: 1.0e-5
+  gamma: 0.98
+  # Against divergence early in the fine-tune: per-step linear LR
+  # warmup from 0.01 x lr over 124 optimizer steps (= 2 epochs: 247 micro-batches / accumulate 4 = 62 steps), then
+  # the same gamma ** epoch decay (main.py LitModel.configure_optimizers; absent = original StepLR).
+  warmup_steps: 124
+  warmup_start_factor: 0.01
+  # Safety net (main.py LitModel.on_before_optimizer_step): a NaN/inf gradient zeroes that step instead of writing NaN
+  # into the weights (bf16 has no GradScaler skip; one inf becomes NaN everywhere after clipping). No effect on finite steps.
+  skip_nonfinite_grad: True
+  wholebody: True
+  color_jitter: brightness_contrast
+  wb_lesion_source: masks_teacher   # WholeBodyLesionTrainDataset (loader.py)
+  wb_lesion_fraction: 0.5           # of the per-GPU WB micro-batch batch_size[1] = 6 -> 3 non-AD + 3 lesion photos
+  wb_lesion_num_workers: 12        # lesion-source DataLoader workers (large SNUBH photos are CPU-heavy)
+  wb_teacher_maps: runs/teacher_maps/hpunet_fixed_b1e-1_seed0_last   # <stem>.npz per train photo
+  wb_teacher_rule: lesion_conditional   # loader.teacher_grade_map: GT mask = where, teacher = how severe
+  loss_kwargs:
+    alpha: 1.0e+2
+    beta: 1.0e-1
+
+test:
+  severity_mode: lesion_mean   # EASI severity bounded to 0-3 (rule b)
+  mc_n: 32
+  batch_size: 1
+  max_num_patches: 32          # patches per forward pass in inference_wholebody (memory)
+  step: 96
+  topk: 10
+
+model:
+  latent_dims: [1,1,1,1]
+  in_channels: 3
+  num_classes: 4
+  num_cuts: 3
+  weights: [[2.96629564, 0.32332072, 0.19056301, 0.51982064], # Erythema(0/1/2/3)   (unused: imbalance 0.0)
+            [0.32092193, 0.4150879,  0.62434273, 2.63964743], # Induration(0/1/2/3)
+            [0.43487157, 0.49160173, 0.69859193, 2.37493478], # Excoriation(0/1/2/3)
+            [0.3619061,  0.43210093, 0.76292346, 2.44306951]] # Lichenification(0/1/2/3)
+  imbalance: 0.0
+  ablation_study:
+    deterministic_model: False
+    without_ordinal_regression: False
+    encoder: resnet50_imagenet  # must match the ROI init checkpoint
+    hpunet_fixes: True  # corrected HPU-Net (see configs/roi_hpunet.yaml)
+    # Root-cause fix of the WB divergence (model/model.py dice_loss): a (sample, sign) whose GT is one grade > 0 over the
+    # whole crop while the saturated ordinal prediction gives it exactly 0 has no non-zero Dice term -> 0/0 = NaN loss
+    # (for example an ROI crop fully inside the lesion, grade 1). Counted as Dice 0 instead.
+    nan_safe_dice: True
