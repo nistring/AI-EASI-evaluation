@@ -1,6 +1,6 @@
 # Probabilistic Ordinal Segmentation for Assessing Eczema Area and Severity Index
 
-<img width="1890" height="1915" alt="image" src="https://github.com/user-attachments/assets/48dc7434-cebb-4cd4-a85d-8873934500a8" />
+<img src="docs/model_overview.png" width="800" alt="Model overview">
 
 [Preprint](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5205389)
 
@@ -17,30 +17,33 @@ git clone https://github.com/nistring/AI-EASI-evaluation.git
 pip install -r requirements.txt
 ```
 
-Pre-trained weights of the submitted version:
-[ROI model](https://drive.google.com/file/d/1Nir6_lJnZyHMf2BJ1yPgAdKCL3enXIzx/view?usp=drive_link),
-[whole-body model](https://drive.google.com/file/d/1NixHaf3K1GaJji9L6sqLsq9gQHFKY2BH/view?usp=drive_link).
+Trained weights ([release v2.0](https://github.com/nistring/AI-EASI-evaluation/releases/tag/v2.0), three seeds per model):
+[ROI model](https://github.com/nistring/AI-EASI-evaluation/releases/download/v2.0/roi_hpunet_seed0.ckpt),
+[whole-body model](https://github.com/nistring/AI-EASI-evaluation/releases/download/v2.0/wb_hpunet_seed0.ckpt).
 
 To predict on your own images, put them in `data/roi_predict/` (lesion-centered images) or `data/wb_predict/image/`
 (whole-body photographs; optional masks of the same file name in `data/wb_predict/mask/`, otherwise black pixels are
 treated as background) and run
 
 ```
-python main.py --phase predict --checkpoint path_to_weights --devices 0 --test-dataset roi_predict   # or wb_predict
+python main.py --phase predict --cfg configs/roi_hpunet.yaml --checkpoint roi_hpunet_seed0.ckpt --devices 0 --test-dataset roi_predict --out-dir results
+python main.py --phase predict --cfg configs/wb_hpunet.yaml --checkpoint wb_hpunet_seed0.ckpt --devices 0 --test-dataset wb_predict --out-dir results
 ```
 
-`config.yaml` is the configuration of the submitted version; set `train.wholebody` to `true` for the whole-body model
-and to `false` for the ROI model.
+The config must match the checkpoint. The weights of the first submitted version
+([ROI](https://drive.google.com/file/d/1Nir6_lJnZyHMf2BJ1yPgAdKCL3enXIzx/view?usp=drive_link),
+[whole body](https://drive.google.com/file/d/1NixHaf3K1GaJji9L6sqLsq9gQHFKY2BH/view?usp=drive_link)) use `config.yaml`
+with `train.wholebody` set to `false` or `true`.
 
 ### Repository
 
 | Path | Content |
 |---|---|
 | `main.py`, `model/`, `loader.py`, `utils.py`, `transforms.py` | Model, data loading, training, testing and EASI computation |
-| `configs/` | Configs of the revised models: ROI model, two ablations, whole-body model ([README](configs/README.md)) |
+| `configs/` | Configs of the models: ROI model, two ablations, whole-body model ([README](configs/README.md)) |
 | `scripts_rev/` | Training and test jobs for one GPU, pixel maps, job queue |
 | `baselines/` | Two-stage pipeline, vision-language models, segmentation foundation models ([README](baselines/README.md)) |
-| `analysis/`, `analysis_wb/` | Analyses behind the tables and figures of the revised paper ([README](analysis/README.md)) |
+| `analysis/`, `analysis_wb/` | Analyses behind the tables and figures of the paper ([README](analysis/README.md)) |
 
 ```bash
 scripts_rev/train_test.sh screen_hpunet_fixed_pre_color_b1e-1 configs/roi_hpunet.yaml 0   # ROI model, seed 0: train and test
